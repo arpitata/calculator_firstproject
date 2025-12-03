@@ -1,0 +1,224 @@
+# app.py
+"""
+Simple Calculator Streamlit app (single-file)
+- Safe expression evaluator (supports +, -, *, /, %, **, parentheses, unary +/-, floats/ints)
+- Two-mode UI: (A) Basic (two numbers + operator) (B) Expression (free-form, safely parsed)
+- Keeps session history (downloadable)
+- Ready to push to a GitHub repo and deploy on https://share.streamlit.io/<your-username>/<repo>/<branch>/app.py
+
+Requirements (not in this file): streamlit
+Install locally: pip install streamlit
+Run locally: streamlit run app.py
+"""
+
+import streamlit as st
+import ast
+import operator as op
+import math
+import csv
+import io
+from typing import Any
+
+st.set_page_config(page_title="Simple Calculator", layout="centered")
+
+# ---------------------------
+# Safe evaluator (AST-based)
+# ---------------------------
+# Allowed operators mapping
+_allowed_operators = {
+    ast.Add: op.add,
+    ast.Sub: op.sub,
+    ast.Mult: op.mul,
+    ast.Div: op.truediv,
+    ast.Mod: op.mod,
+    ast.Pow: op.pow,
+    ast.USub: op.neg,
+    ast.UAdd: op.pos,
+    # Optionally allow floor div: ast.FloorDiv: op.floordiv
+}
+
+# Allowed names/constants (math)
+_allowed_names = {
+    "pi": math.pi,
+    "e": math.e,
+    "tau": math.tau,
+    "inf": math.inf,
+    "nan": math.nan,
+    # Common math functions (if you want to support functions like sin/cos)
+    "sqrt": math.sqrt,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "log": math.log,  # natural log; log(x, base) works too
+    "log10": math.log10,
+    "exp": math.exp,
+    "abs": abs,
+    "round": round,
+}
+
+
+def _safe_eval(node: ast.AST) -> Any:
+    """Recursively evaluate an AST node supporting a safe subset of Python expressions."""
+    if isinstance(node, ast.Expression):
+        return _safe_eval(node.body)
+    if isinstance(node, ast.Num):  # ast.Num (Python <3.8)
+        return node.n
+    if hasattr(ast, "Constant") and isinstance(node, ast.Constant):  # Python 3.8+
+        if isinstance(node.value, (int, float)):
+            return node.value
+        raise ValueError("Unsupported constant type")
+    if isinstance(node, ast.BinOp):
+        left = _safe_eval(node.left)
+        right = _safe_eval(node.right)
+        op_type = type(node.op)
+        if op_type in _allowed_operators:
+            func = _allowed_operators[op_type]
+            return func(left, right)
+        raise ValueError(f"Unsupported binary operator: {op_type}")
+    if isinstance(node, ast.UnaryOp):
+        operand = _safe_eval(node.operand)
+        op_type = type(node.op)
+        if op_type in _allowed_operators:
+            func = _allowed_operators[op_type]
+            return func(operand)
+        raise ValueError(f"Unsupported unary operator: {op_type}")
+    if isinstance(node, ast.Call):
+        # function calls like sqrt(2) or log(10, 2)
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname in _allowed_names and callable(_allowed_names[fname]):
+                args = [_safe_eval(arg) for arg in node.args]
+                return _allowed_names[fname](*args)
+        raise ValueError("Unsupported function or function not allowed")
+    if isinstance(node, ast.Name):
+        name = node.id
+        if name in _allowed_names:
+            return _allowed_names[name]
+        raise ValueError(f"Name '{name}' is not allowed")
+    if isinstance(node, ast.Tuple):
+        return tuple(_safe_eval(elt) for elt in node.elts)
+    raise ValueError(f"Unsupported expression: {type(node)}")
+
+
+def safe_eval_expr(expr: str) -> float:
+    """Safely evaluate an arithmetic expression string and return a float/int result.
+    Raises ValueError on unsupported constructs or on math errors (like division by zero)."""
+    try:
+        parsed = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        raise ValueError("Syntax error in expression") from e
+
+    # Walk AST to ensure only safe nodes exist
+    for node in ast.walk(parsed):
+        if isinstance(node, (ast.Module, ast.Assign, ast.Import, ast.ImportFrom, ast.ClassDef, ast.FunctionDef, ast.Lambda)):
+            raise ValueError("Unsupported or unsafe expression")
+        # allow: Expression, BinOp, UnaryOp, Call, Name, Num/Constant, Load, Tuple
+        allowed_node_types = (
+            ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name,
+            ast.Load, ast.Tuple, ast.Num, getattr(ast, "Constant", ()),
+            ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow, ast.USub, ast.UAdd
+        )
+        if not isinstance(node, allowed_node_types):
+            raise ValueError(f"Unsupported element in expression: {type(node).__name__}")
+
+    result = _safe_eval(parsed)
+    return result
+
+
+# ---------------------------
+# Session state helpers
+# ---------------------------
+if "history" not in st.session_state:
+    st.session_state.history = []  # each entry: dict(expression, result, mode)
+
+def add_history(expression: str, result: str, mode: str = "expr"):
+    st.session_state.history.insert(0, {"expr": expression, "result": result, "mode": mode})
+    # keep history at reasonable length
+    if len(st.session_state.history) > 200:
+        st.session_state.history = st.session_state.history[:200]
+
+
+# ---------------------------
+# UI
+# ---------------------------
+st.title("🧮 Simple Calculator")
+st.caption("Safe expression evaluator + basic mode — single-file Streamlit app. Deploy via share.streamlit.io after pushing to GitHub.")
+
+mode = st.radio("Choose mode", ("Basic (two numbers)", "Expression (safe eval)"))
+
+col_main, col_help = st.columns([3, 1])
+with col_help:
+    st.markdown("**Tips**")
+    st.write("- Use `Expression` mode for things like `2*(3+4)/7` or `sqrt(16)`.")
+    st.write("- Supported constants: `pi`, `e`.")
+    st.write("- Supported functions: `sqrt`, `sin`, `cos`, `tan`, `log`, `log10`, `exp`, `abs`, `round`.")
+
+if mode == "Basic (two numbers)":
+    st.subheader("Basic calculator")
+    c1, c2 = st.columns(2)
+    with c1:
+        a = st.text_input("Number A", value="0", key="basic_a")
+    with c2:
+        b = st.text_input("Number B", value="0", key="basic_b")
+
+    op = st.selectbox("Operator", ["+", "-", "*", "/", "%", "**"], index=0, key="basic_op")
+    btn = st.button("Compute", key="basic_compute")
+
+    if btn:
+        expr = f"({a}) {op} ({b})"
+        try:
+            # Use safe_eval_expr to avoid eval
+            res = safe_eval_expr(expr)
+            display_res = res
+            st.success(f"{expr} = {display_res}")
+            add_history(expr, str(display_res), mode="basic")
+        except Exception as e:
+            st.error(f"Error: {e}")
+
+else:
+    st.subheader("Expression evaluator (safe)")
+    inp = st.text_input("Enter arithmetic expression", value="2*(3+4)/7", key="expr_input")
+    exp_btn = st.button("Evaluate", key="expr_eval")
+
+    if exp_btn:
+        expr = inp.strip()
+        if expr == "":
+            st.warning("Enter an expression.")
+        else:
+            try:
+                res = safe_eval_expr(expr)
+                st.success(f"{expr} = {res}")
+                add_history(expr, str(res), mode="expr")
+            except Exception as e:
+                st.error(f"Error evaluating expression: {e}")
+
+# Memory: quick utilities
+st.markdown("---")
+st.subheader("History")
+if st.session_state.history:
+    # Show top 20 items
+    for i, item in enumerate(st.session_state.history[:20]):
+        st.write(f"**{i+1}.** `{item['expr']}`  →  **{item['result']}**  _(mode: {item['mode']})_")
+else:
+    st.info("No calculations yet — your history will appear here.")
+
+# Downloadable history (CSV)
+def history_csv_bytes():
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["expression", "result", "mode"])
+    for row in st.session_state.history:
+        writer.writerow([row["expr"], row["result"], row["mode"]])
+    return output.getvalue().encode("utf-8")
+
+if st.session_state.history:
+    st.download_button("Download history (CSV)", data=history_csv_bytes(), file_name="calc_history.csv", mime="text/csv")
+
+# Clear history
+if st.button("Clear history"):
+    st.session_state.history = []
+    st.success("History cleared.")
+
+st.markdown("---")
+st.caption("To deploy: push this file (app.py) to a GitHub repo, then use share.streamlit.io to connect the repo and deploy. Example path: share.streamlit.io/<username>/<repo>/<branch>/app.py")
+st.caption("Code copyright: you can modify and reuse this file — it's intentionally small and dependency-light.")
